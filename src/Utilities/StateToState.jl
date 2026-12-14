@@ -9,21 +9,25 @@ const statetostate_references = """
     ddt_hamiltonian_flows(; ρs::AbstractArray{<:Complex,3}, H0::AbstractMatrix{<:Complex})
 Returns a time-series of time derivative of state-to-state flows (\\dot P^H_{j \\leftarrow k}(t)) in each state (j) for a Hermitian or non-Hermitian system Hamiltonian H0.
 """
-function ddt_hamiltonian_flows(; t::AbstractArray{<:Real,1}, ρs::AbstractArray{<:Complex,3}, H0::AbstractMatrix{<:Complex}, external_fields::Union{Nothing,Vector{Utilities.ExternalField}})
+function ddt_hamiltonian_flows(; t::AbstractArray{<:Real,1}, ρs::AbstractArray{<:Complex,3}, H0::AbstractMatrix{<:Complex}, external_fields::Union{Nothing,Vector{Utilities.ExternalField}}=nothing)
     dim = size(H0, 1)
     N = size(ρs, 1)
     ddt_H0_flows = zeros(eltype(ρs), dim, N, dim)
+    ddt_ef_flows = zeros(eltype(ρs), dim, N, dim)
+    ddt_totH0_flows = zeros(eltype(ρs), dim, N, dim)
 
-    H0s = zeros(eltype(ρs), N, dim, dim)
+    totH0s = zeros(eltype(ρs), N, dim, dim)
+    Hefs = zeros(eltype(ρs), N, dim, dim)
     for n in 1:N
-        H0s[n,:,:] .= H0
+        totH0s[n,:,:] .= H0
     end
     if !isnothing(external_fields)
         display("ef")
         for ef in external_fields
             Ht(x) = ef.V(x) * ef.coupling_op
             for n in 1:N
-                H0s[n,:,:] .+= Ht(t[n])
+                totH0s[n,:,:] .+= Ht(t[n])
+                Hefs[n,:,:] .+= Ht(t[n])
             end
         end
     end
@@ -31,12 +35,14 @@ function ddt_hamiltonian_flows(; t::AbstractArray{<:Real,1}, ρs::AbstractArray{
     for j in 1:dim
         for n in 1:N
             for k in 1:dim
-                ddt_H0_flows[j,n,k] = 1im * (ρs[n,j,k] * (H0s[n,:,:]')[k,j] - (H0s[n,:,:])[j,k] * ρs[n,k,j])
+                ddt_H0_flows[j,n,k] = 1im * (ρs[n,j,k] * (H0')[k,j] - (H0)[j,k] * ρs[n,k,j])
+                ddt_ef_flows[j,n,k] = 1im * (ρs[n,j,k] * (Hefs[n,:,:]')[k,j] - (Hefs[n,:,:])[j,k] * ρs[n,k,j])
+                ddt_totH0_flows[j,n,k] = 1im * (ρs[n,j,k] * (totH0s[n,:,:]')[k,j] - (totH0s[n,:,:])[j,k] * ρs[n,k,j])
             end
         end
     end
 
-    ddt_H0_flows
+    ddt_H0_flows, ddt_ef_flows, ddt_totH0_flows
 end
 
 kronecker_delta(i, j) = i == j ? 1 : 0
@@ -77,7 +83,7 @@ function ddt_lindblad_flows(; ρs::AbstractArray{<:Complex,3}, L::Vector{Matrix{
                 for l in L
                     ins, fns = elementary_lindblad_states(l)
                     for i in eachindex(fns)
-                        ddt_L_flows[j,n,k] += (l[fns[i],ins[i]]) ^ 2 * ρs[n,ins[i],ins[i]] * (kronecker_delta(j,fns[i]) * kronecker_delta(k, ins[i]) - kronecker_delta(j,ins[i]) * kronecker_delta(k, fns[i]))
+                        ddt_L_flows[j,n,k] += abs2(l[fns[i],ins[i]]) * ρs[n,ins[i],ins[i]] * (kronecker_delta(j,fns[i]) * kronecker_delta(k, ins[i]) - kronecker_delta(j,ins[i]) * kronecker_delta(k, fns[i]))
                     end
                 end
             end
@@ -91,26 +97,34 @@ end
     statetostate(; t::AbstractArray{<:Real,1}, ρs::AbstractArray{<:Complex,3}, H0::AbstractMatrix{<:Complex}, L::Union{Nothing,Vector{Matrix{ComplexF64}}}=nothing)
 Returns a time-series of total state-to-state flows (P_{j \\leftarrow k}(t)) (and its time derivative) in each state (j) which is the sum of flows arising due to Hamiltonian H0 and Lindbald jump operators L (if any).
 """
-function statetostate(; t::AbstractArray{<:Real,1}, ρs::AbstractArray{<:Complex,3}, H0::AbstractMatrix{<:Complex}, L::Union{Nothing,Vector{Matrix{ComplexF64}}}=nothing, external_fields::Union{Nothing,Vector{Utilities.ExternalField}})
-    ddt_H0_flows = ddt_hamiltonian_flows(; t, ρs, H0, external_fields)
+function statetostate(; t::AbstractArray{<:Real,1}, ρs::AbstractArray{<:Complex,3}, H0::AbstractMatrix{<:Complex}, L::Union{Nothing,Vector{Matrix{ComplexF64}}}=nothing, external_fields::Union{Nothing,Vector{Utilities.ExternalField}}=nothing)
+    ddt_H0_flows, ddt_ef_flows, ddt_totH0_flows = ddt_hamiltonian_flows(; t, ρs, H0, external_fields)
     ddt_L_flows = zero(ddt_H0_flows)
     if !isnothing(L)
         ddt_L_flows = ddt_lindblad_flows(; ρs, L)
     end
 
-    ddt_flows = ddt_H0_flows .+ ddt_L_flows
+    ddt_flows = ddt_totH0_flows .+ ddt_L_flows
 
     flows = zero(ddt_flows)
+    H0_flows = zero(ddt_flows)
+    ef_flows = zero(ddt_flows)
+    totH0_flows = zero(ddt_flows)
+    L_flows = zero(ddt_flows)
     dim = size(H0, 1)
     N = length(t)
 
     for j in 1:dim
         for n in 1:N
             for k in 1:dim
+                H0_flows[j,n,k] = Utilities.trapezoid(t[1:n],ddt_H0_flows[j,1:n,k])
+                ef_flows[j,n,k] = Utilities.trapezoid(t[1:n],ddt_ef_flows[j,1:n,k])
+                totH0_flows[j,n,k] = Utilities.trapezoid(t[1:n],ddt_totH0_flows[j,1:n,k])
+                L_flows[j,n,k] = Utilities.trapezoid(t[1:n],ddt_L_flows[j,1:n,k])
                 flows[j,n,k] = Utilities.trapezoid(t[1:n],ddt_flows[j,1:n,k])
             end
         end
     end
 
-    ddt_flows, flows
+    ddt_flows, H0_flows, ef_flows, totH0_flows, L_flows, flows
 end
