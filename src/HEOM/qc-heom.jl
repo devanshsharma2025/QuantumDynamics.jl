@@ -2,7 +2,7 @@ module QCHEOM
 
 using OrdinaryDiffEq
 using ..HEOMStructure
-using ..SpectralDensities, ..Solvents, ..Utilities
+using ..SpectralDensities, ..SpectralDensityDecompositions, ..Solvents, ..Utilities
 
 function single_propagate(phasespacepoints, solvent, Hamiltonian, sops, nveclist, npluslocs, nminuslocs, mode_map, decomps, β, decay, ρ0exp, ntimes, dt, extraargs::Utilities.DiffEqArgs, verbose)
     tspan = (0.0, ntimes * dt)
@@ -18,7 +18,7 @@ function single_propagate(phasespacepoints, solvent, Hamiltonian, sops, nveclist
         params = HEOMStructure.HEOMParams(Hamiltonian, nothing, nothing, (solvent, ps), sops, sops2, nveclist, npluslocs, nminuslocs, mode_map, decomps, [0.0], β, decay, raising_coeffs, lowering_coeffs, workspace, tmp1)
         prob = ODEProblem{true}(HEOMStructure.scaled_HEOM_RHS!, ρ0exp, tspan, params)
         sol = solve(prob, extraargs.solver, reltol=extraargs.reltol, abstol=extraargs.abstol, saveat=dt)
-        for t=1:length(sol)
+        for t=1:ntimes+1
             @inbounds ρs[t, :, :] .+= sol.u[t][:, :, 1]
         end
         if verbose && (j % update_len == 0)
@@ -28,12 +28,12 @@ function single_propagate(phasespacepoints, solvent, Hamiltonian, sops, nveclist
     ρs, Npoints
 end
 
-function propagate(; Hamiltonian::Matrix{ComplexF64}, Jw::AbstractVector{<:SpectralDensities.SpectralDensity}, solvent::Solvents.Solvent, ρ0::Matrix{ComplexF64}, β::Real, dt::Real, ntimes::Int, num_modes::Int, Lmax::Int, sops::Vector{Matrix{ComplexF64}}, extraargs::Utilities.DiffEqArgs=Utilities.DiffEqArgs(), verbose::Bool=false)
+function propagate(; Hamiltonian::Matrix{ComplexF64}, Jw::AbstractVector{<:SpectralDensities.SpectralDensity}, solvent::Solvents.Solvent, ρ0::Matrix{ComplexF64}, β::Real, dt::Real, ntimes::Int, tol::Float64, Lmax::Int, sops::Vector{Matrix{ComplexF64}}, extraargs::Utilities.DiffEqArgs=Utilities.DiffEqArgs(), verbose::Bool=false)
     nbaths = length(Jw)
-    decomps = Vector{SpectralDensities.ExponentialDecomposition}(undef, length(Jw))
+    decomps = Vector{SpectralDensityDecompositions.ExponentialDecomposition}(undef, length(Jw))
     for (i, jw) in enumerate(Jw)
         # @assert typeof(jw) == SpectralDensities.DrudeLorentz "HEOM has only been implemented for the Drude-Lorentz spectral density."
-        decomps[i] = SpectralDensities.imaginary_response_decomposition(jw, num_modes)
+        decomps[i] = SpectralDensityDecompositions.decompose(jw, tol)
         @info "Decomposed bath number $i."
     end
     nveclist, npluslocs, nminuslocs, mode_map = HEOMStructure.setup_simulation(decomps, Lmax)

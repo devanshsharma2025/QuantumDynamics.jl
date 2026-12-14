@@ -1,7 +1,7 @@
 module HEOMStructure
 
-using LinearAlgebra: mul!
-using ..SpectralDensities, ..Solvents, ..Utilities
+using LinearAlgebra: mul!, axpy!
+using ..SpectralDensities, ..SpectralDensityDecompositions, ..Solvents, ..Utilities
 
 """
     get_vecs(len::Int, L::Int)
@@ -30,7 +30,7 @@ function get_mode_map(decompositions)
 end
 
 """
-    setup_simulation(decompositions::Vector{SpectralDensities.ExponentialDecomposition}, Lmax::Int)
+    setup_simulation(decompositions::Vector{SpectralDensityDecompositions.ExponentialDecomposition}, Lmax::Int)
 
 Sets up the HEOM hierarchy for a collection of bath exponential decompositions.
 
@@ -61,7 +61,7 @@ The flattening of exponential modes allows the hierarchy implementation to
 handle arbitrary spectral density decompositions, including baths with
 different numbers of exponential terms and complex-conjugate pole pairs.
 """
-function setup_simulation(decompositions::Vector{SpectralDensities.ExponentialDecomposition}, Lmax::Int)
+function setup_simulation(decompositions::Vector{SpectralDensityDecompositions.ExponentialDecomposition}, Lmax::Int)
     # Map flattened exponential index -> (bath index, local exponential index)
     mode_map = get_mode_map(decompositions)
     num_modes = length(mode_map)
@@ -129,7 +129,7 @@ struct HEOMParams{Ltype <: Union{Nothing, Vector{Matrix{ComplexF64}}}, EField <:
     npluslocs::Matrix{Int}
     nminuslocs::Matrix{Int}
     mode_map::Vector{Tuple{Int,Int}}
-    decomps::Vector{SpectralDensities.ExponentialDecomposition}
+    decomps::Vector{SpectralDensityDecompositions.ExponentialDecomposition}
     Δk::Vector{Float64}
     β::Float64
     decay::Vector{ComplexF64}
@@ -195,9 +195,16 @@ function uncoupled_eom!(dρ, ρ, params::HEOMParams{Nothing, T}, t) where T
 end
 function uncoupled_eom!(dρ, ρ, params::HEOMParams{Vector{Matrix{ComplexF64}}, T}, t) where T
     get_base_eom!(dρ, ρ, params.H, params.tmp1, params.external_fields, t)
-    for n in axes(ρ, 3)
-        for (L, LdagL) in zip(params.L, params.LdagL)
-            dρ[:, :, n] .+= L * ρ[:, :, n] * L' .- 0.5 .* LdagL * ρ[:, :, n] .- 0.5 .* ρ[:, :, n] * LdagL
+    for (L, LdagL) in zip(params.L, params.LdagL)
+        Ldag = L'
+        for n in axes(ρ, 3)
+            ρn = @view ρ[:, :, n]
+            dρn = @view dρ[:, :, n]
+            mul!(params.tmp1, ρn, Ldag)
+            mul!(dρn, L, params.tmp1, 1.0, 1.0)
+            mul!(dρn, LdagL, ρn, -0.5, 1.0)
+            mul!(dρn, ρn, LdagL, -0.5, 1.0)
+            # dρn .+= L * ρn * Ldag .- 0.5 .* LdagL * ρn .- 0.5 .* ρn * LdagL
         end
     end
     nothing
@@ -206,20 +213,22 @@ function scaled_HEOM_RHS!(dρ, ρ, params, t)
     @inbounds begin
         uncoupled_eom!(dρ, ρ, params, t)
         for n in axes(ρ, 3)
-            # ADO decay
-            @. dρ[:, :, n] -= params.decay[n] * ρ[:, :, n]
-
-            # Residual correction terms (one per bath)
-            for (Δk, co, co2) in zip(params.Δk, params.coupl, params.coupl2)
-                Utilities.double_commutator!(params.workspace, co, co2, ρ[:, :, n], params.tmp1)
-                dρ[:, :, n] .-= Δk .* params.workspace
-            end
-
             @views begin
+                ρn = ρ[:, :, n]
+                dρn = dρ[:, :, n]
                 nvec = params.nveclist[n]
                 npluslocs = params.npluslocs[:, n]
                 nminuslocs = params.nminuslocs[:, n]
                 ρplus = params.workspace
+            end
+
+            # ADO decay
+            @. dρn -= params.decay[n] * ρn
+
+            # Residual correction terms (one per bath)
+            for (Δk, co, co2) in zip(params.Δk, params.coupl, params.coupl2)
+                Utilities.double_commutator!(params.workspace, co, co2, ρn, params.tmp1)
+                dρn .-= Δk .* params.workspace
             end
 
             # Loop over baths
@@ -238,28 +247,22 @@ function scaled_HEOM_RHS!(dρ, ρ, params, t)
                     # Raising contribution
                     loc_plus = npluslocs[k]
                     if loc_plus > 0
-                        # ρplus .+= sqrt((nvec[k] + 1) * dec.scale[mode]) * ρ[:, :, loc_plus]
-                        ρplus .+= params.raising_coeffs[k, n] * ρ[:, :, loc_plus]
+                        @views axpy!(params.raising_coeffs[k, n], ρ[:, :, loc_plus], ρplus)
                     end
-
                     # Lowering contribution
                     loc_minus = nminuslocs[k]
                     if loc_minus > 0
-                        # α = -1im * sqrt(nvec[k] / dec.scale[mode])
-                        # @views mul!(dρ[:, :, n], co, ρ[:, :, loc_minus], α * dec.c[mode], 1.0)
-                        # @views mul!(dρ[:, :, n], ρ[:, :, loc_minus], co, -α * dec.ctilde[mode], 1.0)
-                        @views mul!(dρ[:, :, n], co, ρ[:, :, loc_minus], params.lowering_coeffs[k, n] * dec.c[mode], 1.0)
-                        @views mul!(dρ[:, :, n], ρ[:, :, loc_minus], co, -params.lowering_coeffs[k, n] * dec.ctilde[mode], 1.0)
+                        @views mul!(dρn, co, ρ[:, :, loc_minus], params.lowering_coeffs[k, n] * dec.c[mode], 1.0)
+                        @views mul!(dρn, ρ[:, :, loc_minus], co, -params.lowering_coeffs[k, n] * dec.ctilde[mode], 1.0)
                     end
                 end
 
                 # Apply commutator once per bath
-                Utilities.commutator!(params.tmp1, co, ρplus)
-                dρ[:, :, n] .+= -1im * params.tmp1
+                mul!(dρn, co, ρplus, -1.0im, 1.0)
+                mul!(dρn, ρplus, co, 1.0im, 1.0)
             end
         end
     end
     nothing
 end
-
 end
